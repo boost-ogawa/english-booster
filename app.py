@@ -17,6 +17,9 @@ from matplotlib import rcParams
 # --- 定数設定 ---
 GITHUB_DATA_URL = "https://raw.githubusercontent.com/boost-ogawa/english-booster/main/data.csv"
 HEADER_IMAGE_URL = "https://github.com/boost-ogawa/english-booster/blob/main/English%20Booster_header.jpg?raw=true"
+LEGACY_CSV_URL = "https://raw.githubusercontent.com/boost-ogawa/english-booster/main/user.csv"
+# user.csv に手入力した最後の日付。これより後の記録は Firestore から自動反映する
+LEGACY_CUTOFF = "2026-06-04"
 
 # --- Firebaseの初期化 ---
 firebase_creds_dict = dict(st.secrets["firebase"])
@@ -53,26 +56,66 @@ def save_config(fixed_row_index):
         st.error(f"設定の保存に失敗しました: {e}")
 
 # --- Firestoreに結果を保存する関数 ---
+# 戻り値: この教材の初回受験なら True、2回目以降なら False、保存失敗なら None
 def save_results(wpm, correct_answers, material_id, nickname):
     jst = timezone('Asia/Tokyo')
     timestamp = datetime.now(jst).isoformat()
-    result_data = {
-        "nickname": nickname,
-        "timestamp": timestamp,
-        "material_id": material_id,
-        "wpm": round(wpm, 1),
-        "correct_answers": correct_answers
-    }
     try:
+        # 同じ教材の記録がすでにあるか確認（全回数は保存し、初回かどうかを印で残す）
+        previous = (db.collection("results")
+                      .where("nickname", "==", nickname)
+                      .where("material_id", "==", material_id)
+                      .limit(1).get())
+        is_first = len(previous) == 0
+        result_data = {
+            "nickname": nickname,
+            "timestamp": timestamp,
+            "material_id": material_id,
+            "wpm": round(wpm, 1),
+            "correct_answers": correct_answers,
+            "is_first": is_first,
+        }
         db.collection("results").add(result_data)
-        print("結果が保存されました")
+        print(f"結果が保存されました (is_first={is_first})")
+        load_wpm_history.clear()  # 過去の結果表・グラフに即反映させる
         user_profile_ref = db.collection("user_profiles").document(nickname)
-        user_profile_ref.update({
+        user_profile_ref.set({
             "watched_materials": firestore.ArrayUnion([material_id])
-        })
-        print(f"ユーザー {nickname} の教材完了履歴が更新されました: {material_id}")
+        }, merge=True)
+        return is_first
     except Exception as e:
         st.error(f"結果の保存に失敗しました: {e}")
+        return None
+
+# --- WPM履歴（user.csv の手入力分 + Firestore の各教材の初回記録）を取得する関数 ---
+@st.cache_data(ttl=300)
+def load_wpm_history(nickname):
+    frames = []
+    # 1) 手入力時代の記録（user.csv）
+    try:
+        legacy = pd.read_csv(LEGACY_CSV_URL)
+        legacy = legacy[legacy["nickname"] == nickname][["date", "wpm"]].copy()
+        legacy["date"] = pd.to_datetime(legacy["date"], errors="coerce")
+        frames.append(legacy)
+    except Exception as e:
+        print(f"user.csv の読み込みに失敗しました: {e}")
+    # 2) Firestore の記録から、教材ごとに一番最初の1回だけを採用
+    docs = db.collection("results").where("nickname", "==", nickname).stream()
+    rows = [d.to_dict() for d in docs]
+    if rows:
+        fs = pd.DataFrame(rows)
+        if "material_id" not in fs.columns:
+            fs["material_id"] = None
+        fs["ts"] = pd.to_datetime(fs["timestamp"], utc=True, errors="coerce").dt.tz_convert("Asia/Tokyo")
+        fs = fs.dropna(subset=["ts"]).sort_values("ts")
+        fs = fs.drop_duplicates(subset="material_id", keep="first")
+        fs["date"] = fs["ts"].dt.tz_localize(None).dt.normalize()
+        fs = fs[fs["date"] > pd.Timestamp(LEGACY_CUTOFF)]
+        frames.append(fs[["date", "wpm"]])
+    if not frames:
+        return pd.DataFrame(columns=["date", "wpm"])
+    df = pd.concat(frames).dropna(subset=["date", "wpm"])
+    return df.sort_values("date").reset_index(drop=True)
 
 # --- ページ設定（最初に書く必要あり） ---
 st.set_page_config(page_title="Speed Reading App", layout="wide", initial_sidebar_state="collapsed")
@@ -453,29 +496,14 @@ elif st.session_state.page == 1:
                     st.subheader("過去の結果")
 
                     try:
-                        # GitHub 上の CSV を読み込む
-                        GITHUB_USER_CSV = "https://raw.githubusercontent.com/boost-ogawa/english-booster/main/user.csv"
-                        df_wpm = pd.read_csv(GITHUB_USER_CSV)
-                        df_user = df_wpm[df_wpm["nickname"] == st.session_state.nickname]
-
+                        df_user = load_wpm_history(st.session_state.nickname)
                         if not df_user.empty:
-                            # 日付順に降順ソート（最新が上）
-                            df_user["date"] = pd.to_datetime(df_user["date"])
-                            df_user = df_user.sort_values("date", ascending=False)
-
-                            # 表示列を WPM グラフ用に合わせる
-                            df_display = df_user[["date", "wpm"]]
-                            df_display = df_display.rename(columns={
-                                "date": "測定年月日",
-                                "wpm": "WPM"
-                            })
-                            # 日付を文字列に変換
+                            df_display = df_user.sort_values("date", ascending=False).rename(
+                                columns={"date": "測定年月日", "wpm": "WPM"})
                             df_display["測定年月日"] = df_display["測定年月日"].dt.strftime('%Y/%m/%d')
                             st.dataframe(df_display.reset_index(drop=True), hide_index=True)
                         else:
                             st.info("過去の結果データはまだありません。")
-                    except FileNotFoundError:
-                        st.error("user.csv が見つかりません。")
                     except Exception as e:
                         st.error(f"結果表表示中にエラーが発生しました: {e}")
                     
@@ -536,82 +564,66 @@ elif st.session_state.page == 3:
             st.error("両方の質問に答えてください。")
 # --- 結果表示ページ（page 4） ---
 elif st.session_state.page == 4:
-    st.success("結果を記録しました。")
+    data = load_material(GITHUB_DATA_URL, st.session_state.fixed_row_index)
+    if data is None:
+        st.stop()
+
+    # --- 先に判定と保存を行う（グラフに今回の結果を反映させるため） ---
+    wpm = 0.0
+    correct1 = correct2 = False
+    has_time = bool(st.session_state.start_time and st.session_state.stop_time)
+    if has_time:
+        total_time = st.session_state.stop_time - st.session_state.start_time
+        word_count = len(data['main'].split())
+        wpm = (word_count / total_time) * 60
+        correct1 = st.session_state.q1 == data['A1']
+        correct2 = st.session_state.q2 == data['A2']
+        st.session_state["final_correct1"] = correct1
+        st.session_state["final_correct2"] = correct2
+        if not st.session_state.submitted:
+            material_id_to_save = data.get('material_id_for_save', str(st.session_state.fixed_row_index))
+            st.session_state.save_is_first = save_results(
+                wpm, int(correct1) + int(correct2), material_id_to_save, st.session_state.nickname)
+            st.session_state.submitted = True
+
+    is_first = st.session_state.get("save_is_first")
+    if is_first is True:
+        st.success("結果を記録しました。この教材の初回記録として、過去の結果に反映されます。")
+    elif is_first is False:
+        st.info("この教材は2回目以降のため、過去の結果には反映されません（練習として記録だけ残ります）。")
+
     col1, col2 = st.columns([1, 2])
 
     # --- 右カラム: WPM推移グラフ ---
     with col2:
         st.subheader(f"{st.session_state.nickname}さんのWPM推移（過去の結果）")
-
         try:
-            GITHUB_USER_CSV = "https://raw.githubusercontent.com/boost-ogawa/english-booster/main/user.csv"
-            df_wpm = pd.read_csv(GITHUB_USER_CSV)
-            df_user = df_wpm[df_wpm["nickname"] == st.session_state.nickname]
-
+            df_user = load_wpm_history(st.session_state.nickname)
             if not df_user.empty:
-                # ★★★ 修正箇所: 日付処理を改善し、時系列でソートを確実に行う ★★★
-                
-                # 1. 'date' 列をDatetime型に変換（エラーが発生する場合は 'coerce' で無効な値をNaTに）
-                df_user["date"] = pd.to_datetime(df_user["date"], errors='coerce')
-                
-                # 2. NaT（無効な日付）を削除
-                df_user = df_user.dropna(subset=["date"])
-                
-                # 3. 日付（Datetimeオブジェクト）で昇順ソート（古いものが左に来るように）
-                df_user = df_user.sort_values("date", ascending=True)
-
-                # 4. グラフ描画用に、X軸の表示形式を文字列に変換（ソート後に実施）
-                df_user["display_date"] = df_user["date"].dt.strftime('%Y/%m/%d')
-
-                # グラフ描画
+                labels = df_user["date"].dt.strftime('%Y/%m/%d').tolist()
+                x = list(range(len(df_user)))
                 fig, ax = plt.subplots(figsize=(8, 4))
-                # グラフのX軸には、ソートされた日付文字列（display_date）を使用
-                ax.plot(df_user["display_date"], df_user["wpm"], marker='o', linestyle='-')
-
-                # 縦軸固定
+                ax.plot(x, df_user["wpm"], marker='o', linestyle='-')
                 ax.set_ylim(0, 400)
                 ax.set_yticks(range(0, 401, 50))
                 ax.set_ylabel("WPM")
                 ax.set_xlabel("Measurement Date")
-                
-                # X軸のラベルが重ならないように45度回転
-                plt.xticks(rotation=45)
-                # X軸の目盛りをデータポイントの数に応じて設定 (省略されるのを防ぐ)
-                ax.set_xticks(df_user["display_date"])
-                
+                ax.set_xticks(x)
+                ax.set_xticklabels(labels, rotation=45)
                 plt.grid(axis='y', linestyle='--', alpha=0.7)
-
                 st.pyplot(fig)
             else:
                 st.info("WPMデータがまだありません。")
-        except FileNotFoundError:
-            st.error("user.csv が見つかりません。")
         except Exception as e:
             st.error(f"WPMグラフ描画中にエラーが発生しました: {e}")
 
     # --- 左カラム: 今回の結果表示 ---
     with col1:
-        data = load_material(GITHUB_DATA_URL, st.session_state.fixed_row_index)
-        if data is None:
-            st.stop()
         st.subheader("Result")
-        correct_answers_to_store = 0
-        wpm = 0.0
-        if st.session_state.start_time and st.session_state.stop_time:
-            total_time = st.session_state.stop_time - st.session_state.start_time
-            word_count = len(data['main'].split())
-            wpm = (word_count / total_time) * 60
+        if has_time:
             st.write(f"総単語数: {word_count} 語")
             st.write(f"所要時間: {total_time:.2f} 秒")
             st.write(f"単語数/分: **{wpm:.1f}** WPM")
-
-            # --- 判定と記録 ---
-            correct1 = st.session_state.q1 == data['A1']
-            correct2 = st.session_state.q2 == data['A2']
-
-            # 判定を固定しておく（訳ページ遷移時に一瞬Falseになるのを防ぐ）
-            st.session_state["final_correct1"] = correct1
-            st.session_state["final_correct2"] = correct2
 
             st.write(f"Q1: {'✅ 正解' if correct1 else '❌ 不正解'}")
             st.write(f"あなたの解答: {st.session_state.q1}")
@@ -621,14 +633,7 @@ elif st.session_state.page == 4:
             st.write(f"あなたの解答: {st.session_state.q2}")
             st.write(f"正しい答え: {data['A2']}")
 
-            correct_answers_to_store = int(correct1) + int(correct2)
-            if not st.session_state.submitted:
-                material_id_to_save = data.get('material_id_for_save', str(st.session_state.fixed_row_index))
-                save_results(wpm, correct_answers_to_store, material_id_to_save, st.session_state.nickname)
-                st.session_state.submitted = True
-
         if st.button("意味を確認"):
-            # 遷移時に判定結果を保持したままpage変更
             st.session_state.page = 5
             st.rerun()
 
@@ -668,7 +673,7 @@ elif st.session_state.page == 5:
     if st.button("終了"):
         # 終了時に状態をクリア
         for key in ["page", "start_time", "stop_time", "submitted",
-                    "q1", "q2", "final_correct1", "final_correct2"]:
+                    "q1", "q2", "final_correct1", "final_correct2", "save_is_first"]:
             st.session_state[key] = None
         st.session_state.page = 1
         st.rerun()
